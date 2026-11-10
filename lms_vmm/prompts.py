@@ -1,10 +1,11 @@
+from dataclasses import dataclass
 import os
 import sys
 import re
 import fnmatch
 import time
 from pathlib import Path
-from typing import Literal, Iterable, Callable
+from typing import Literal, Iterable, Callable, Optional, Tuple
 
 __all__ = ["prompt_yes_no", "prompt_selection", "prompt_enum", "prompt_bool", "prompt_int", "prompt_float", "prompt_path", "input_options", "input_add_options", "prompt_regex"]
 
@@ -26,31 +27,52 @@ def prompt_yes_no(message: str, force: bool):
         else:
             print("Please enter Y or N.")
 
-def prompt_selection(label: str, prompt: str, options: Iterable[str], wildcard: bool=False, default: str=None, showOptions: bool=True) -> list[str] | None:
+def prompt_selection(
+    label: str,
+    prompt: str,
+    options: Iterable[str],
+    wildcard: bool=False,
+    default: str | list[str]=None,
+    showOptions: bool=True,
+    preview_wildcard: bool = False,
+    draw_preview: Callable[[str], str] | None = None,
+    resolve_wildcard: bool = True
+) -> list[str] | None:
+    
+    def return_default():
+        if isinstance(default, list):
+            append_to_line_above(prompt, ", ".join(default))
+            return default
+        else:
+            append_to_line_above(prompt, default)
+            return [d.strip() for d in default.split(',')]
     
     if showOptions:
         print(f"\nAvailable {label}:")    
         for option in options:
-            if option == default:
+            
+            if isinstance(default, list):
+                if option in default:
+                    print(f" - *{option}*")            
+            elif option == default:
                 print(f" - *{option}*")
             else:
                 print(f" - {option}")
                 
     if sys.platform == "win32":
-        selected = input_add_options(prompt, options, wildcard)
+        selected = input_add_options(prompt, options, wildcard, preview_wildcard=preview_wildcard, draw_preview=draw_preview, resolve_wildcard=resolve_wildcard)
         if not selected:
             if default:
-                append_to_line_above(prompt, ", ".join(default))
-            return default
+                return return_default()
         return selected
                 
     while True:
+        # TODO: Test changes to default and return list(matched)
         answer = input(prompt).strip()
 
         if not answer:
             if default:
-                append_to_line_above(prompt, ", ".join(default))
-            return default
+                return return_default()
 
         selected = {
             item.strip()
@@ -94,7 +116,7 @@ def prompt_selection(label: str, prompt: str, options: Iterable[str], wildcard: 
         if len(matched) == 0:
             continue
 
-        return matched
+        return list(matched)
 
 def prompt_enum(label: str, options: Iterable[str], default: str=None, allow_empty: bool = None, print_options: bool = True) -> str:
     if not options:
@@ -335,39 +357,75 @@ def prompt_path(message: str, default: str=None, allowEmpty: bool=False, mustExi
         # If it passes all checks, return the valid string path
         return user_input
 
-def get_char_async(timeout: float=0.05) -> str:
+def get_char_async(timeout: float = 0.05) -> Tuple[Optional[str], Optional[str]]:
     """Checks if a key is waiting asynchronously. 
     
-    Returns "LEFT", "RIGHT", "UP", or "DOWN" for arrow keys, the character string for normal keys,
-    an empty string "" for unhandled extended keys, or None if no key was pressed.
+    Returns a tuple: (key_name, modifier_name)
     """
     if os.name == 'nt':
         import msvcrt
+        import ctypes
+        
+        # Native Win32 function to check real-time modifier states
+        def get_win_modifiers():
+            # 0x8000 check determines if the high-order bit is set (key is pressed down)
+            is_shift = bool(ctypes.windll.user32.GetKeyState(0x10) & 0x8000)
+            is_ctrl = bool(ctypes.windll.user32.GetKeyState(0x11) & 0x8000)
+            is_alt = bool(ctypes.windll.user32.GetKeyState(0x12) & 0x8000)
+            
+            if is_ctrl and is_shift: return "CTRL_SHIFT"
+            if is_ctrl: return "CTRL"
+            if is_shift: return "SHIFT"
+            if is_alt: return "ALT"
+            return None
+
         start = time.time()
         while time.time() - start < timeout:
             if msvcrt.kbhit():
                 char = msvcrt.getwch()
-                # Windows extended keys (like arrows) start with \x00 or \xe0
+                modifier = get_win_modifiers()
+                
+                # 1. Handle regular arrow/navigation blocks (\x00 or \xe0 prefixes)
                 if char in ("\x00", "\xe0"):  
                     next_char = msvcrt.getwch()
-                    if next_char == "G": return "HOME"   # Home Key on Windows
-                    if next_char == "O": return "END"    # End Key on Windows
-                    if next_char == "S": return "DELETE"
-                    if next_char == "H": return "UP"
-                    if next_char == "P": return "DOWN"
-                    if next_char == "K": return "LEFT"
-                    if next_char == "M": return "RIGHT"
-                    return "" # Other extended key
-                return char
+                    
+                    win_nav = {
+                        "I": "PAGE_UP", "Q": "PAGE_DOWN", "G": "HOME", "O": "END", 
+                        "S": "DELETE", "H": "UP", "P": "DOWN", "K": "LEFT", "M": "RIGHT"
+                    }
+                    
+                    win_ctrl = {
+                        " ": "UP", " ": "DOWN", "s": "LEFT", "t": "RIGHT",
+                        " ": "PAGE_UP", "v": "PAGE_DOWN", "w": "HOME", "u": "END"
+                    }
+                    
+                    if next_char in win_ctrl:
+                        return (win_ctrl[next_char], "CTRL")
+                    if next_char in win_nav:
+                        # Fallback if win_modifiers missed it, but scancode caught it
+                        final_mod = modifier if modifier else ("SHIFT" if char == "\x00" else None)
+                        return (win_nav[next_char], final_mod)
+                        
+                    return ("", None)
+                
+                # 2. Layout fix: If 'à' or another char was read but Shift/Ctrl is down, 
+                # map it cleanly instead of returning the raw localized character.
+                if modifier == "SHIFT" and char == 'à':
+                    # If you were pressing Shift + Arrow when 'à' fired, resolve the arrow
+                    # Otherwise, return it as a modified text key
+                    return (char, "SHIFT") 
+                    
+                return (char, modifier)
             time.sleep(0.01)
-        return None
+        return None, None
+        
     else:
         import tty
         import termios
         import select
         
         if not sys.stdin.isatty():
-            return sys.stdin.read(1)
+            return (sys.stdin.read(1), None)
             
         fd = sys.stdin.fileno()
         old_settings = termios.tcgetattr(fd)
@@ -376,34 +434,59 @@ def get_char_async(timeout: float=0.05) -> str:
             rlist, _, _ = select.select([sys.stdin], [], [], timeout)
             if rlist:
                 char = sys.stdin.read(1)
-                # Unix arrow keys start with the escape character \x1b
-                # Enhanced Unix block parsing both ANSI and Application sequences
                 if char == '\x1b':
                     r, _, _ = select.select([sys.stdin], [], [], 0.01)
                     if r:
                         next_chars = sys.stdin.read(2)
-                        if next_chars == '[A': return "UP"
-                        if next_chars == '[B': return "DOWN"
-                        if next_chars == '[D': return "LEFT"
-                        if next_chars == '[C': return "RIGHT"
-                        if next_chars == '[F': return "END"
-                        if next_chars == '[H': return "HOME"  
                         
-                        # Handle the extended 3-character ANSI layouts: '\x1b[3~' for Delete
-                        if next_chars in ('[1', '[3', '[4'):
+                        # Standard Arrows
+                        if next_chars == '[A': return ("UP", None)
+                        if next_chars == '[B': return ("DOWN", None)
+                        if next_chars == '[D': return ("LEFT", None)
+                        if next_chars == '[C': return ("RIGHT", None)
+                        if next_chars == '[F': return ("END", None)
+                        if next_chars == '[H': return ("HOME", None)  
+                        
+                        # Handle Modified Keys (\x1b[1;5A layout)
+                        if next_chars == '[1':
+                            modifier_sequence = sys.stdin.read(3)  # Reads ';5A'
+                            if len(modifier_sequence) == 3 and modifier_sequence[0] == ';':
+                                mod = modifier_sequence[1]
+                                direction = modifier_sequence[2]
+                                
+                                # Resolve modifier
+                                mod_name = None
+                                if mod == '2': mod_name = "SHIFT"
+                                elif mod == '3': mod_name = "ALT"
+                                elif mod == '5': mod_name = "CTRL"
+                                elif mod == '6': mod_name = "CTRL_SHIFT"
+                                
+                                # Resolve direction
+                                dir_name = ""
+                                if direction == 'A': dir_name = "UP"
+                                elif direction == 'B': dir_name = "DOWN"
+                                elif direction == 'C': dir_name = "RIGHT"
+                                elif direction == 'D': dir_name = "LEFT"
+                                
+                                if dir_name:
+                                    return (dir_name, mod_name)
+                            return ('\x1b' + next_chars + modifier_sequence, None)
+                        
+                        # Handle 4-character layouts (PageUp, PageDown, Delete)
+                        if next_chars in ('[3', '[5', '[6'):
                             extra = sys.stdin.read(1)
                             if extra == '~':
-                                if next_chars == '[3': return "DELETE"
-                                if next_chars == '[1': return "HOME"  
-                                if next_chars == '[4': return "END"   
-                            return '\x1b' + next_chars + extra
+                                if next_chars == '[5': return ("PAGE_UP", None)
+                                if next_chars == '[6': return ("PAGE_DOWN", None)
+                                if next_chars == '[3': return ("DELETE", None)
+                            return ('\x1b' + next_chars + extra, None)
                             
-                        return '\x1b' + next_chars 
-                return char
-            return None
+                        return ('\x1b' + next_chars, None) 
+                return (char, None)
+            return (None, None)
         finally:
             termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
-
+            
 def append_to_line_above(original_string: str, text_to_append: str):
     # 1. Trim trailing whitespace from your prompt string
     trimmed_string = original_string.rstrip()
@@ -471,8 +554,9 @@ def get_posix_cursor_pos():
             return (0, 0)
 
 
+# TODO: Char inserting
+# TODO: Test on linux and remove fallback
 def input_options(prompt: str, options: list[str], default: str | None = None) -> str:
-    # TODO: Test on linux and remove fallback
     if not options or sys.platform != "win32":
         return input(prompt)
         sys.stderr.write(f"Prompt {label} has no available options!\n")
@@ -497,7 +581,7 @@ def input_options(prompt: str, options: list[str], default: str | None = None) -
     selection_chars = []
     prompt_count = len(prompt) + 1
     options_count = len(options)
-    select_index = -1
+    choice_index = -1
     cursor_pos = 0
     options = list(options)
     
@@ -517,7 +601,7 @@ def input_options(prompt: str, options: list[str], default: str | None = None) -
             sys.stdout.flush()
 
             # Read input
-            char = get_char_async(timeout=0.05)
+            char, mod = get_char_async(timeout=0.05)
 
             if char is None:
                 continue
@@ -537,27 +621,27 @@ def input_options(prompt: str, options: list[str], default: str | None = None) -
                 col = x - len(prompt)
                 if len(selection_chars) > col:
                     selection_chars.pop(col)
-                    select_index = -1
+                    choice_index = -1
 
             elif char == "\x03":
                 # Handle Ctrl+C
                 raise KeyboardInterrupt
             
             elif char in ("UP", "DOWN"):
-                if select_index == -1:
+                if choice_index == -1:
                     if default:
-                        select_index = options.index(default)
+                        choice_index = options.index(default)
                     else:
-                        select_index = 0 if char == "UP" else options_count - 1
+                        choice_index = 0 if char == "DOWN" else options_count - 1
                 elif char == "UP":
-                    select_index -= 1
-                    if select_index < 0:
-                        select_index = options_count - 1
+                    choice_index -= 1
+                    if choice_index < 0:
+                        choice_index = options_count - 1
                 else:
-                    select_index += 1
-                    if select_index >= options_count:
-                        select_index = 0
-                selection_chars = list(options[select_index])
+                    choice_index += 1
+                    if choice_index >= options_count:
+                        choice_index = 0
+                selection_chars = list(options[choice_index])
                 cursor_pos = len(selection_chars)
                 
             elif char in ("LEFT", "RIGHT"):
@@ -583,7 +667,7 @@ def input_options(prompt: str, options: list[str], default: str | None = None) -
             elif char and ord(char) >= 32:
                 # Append typed character
                 selection_chars.append(char)
-                select_index = -1
+                choice_index = -1
                 cursor_pos += 1
 
     except KeyboardInterrupt:
@@ -594,7 +678,19 @@ def input_options(prompt: str, options: list[str], default: str | None = None) -
     print()
     return "".join(selection_chars)
 
-def input_add_options(prompt: str, options: list[str], wildcard: bool = False, delimeter = ', ') -> list[str]:
+# TODO: Handle terminal resize
+# TODO: Switch to old version if all options fit on 1 line
+# TODO: Cleanup and optimize (Very poorly optimized right now)
+def input_add_options(
+    prompt: str,
+    options: list[str],
+    wildcard: bool = False,
+    delimeter = ', ',
+    preview_wildcard: bool = False,
+    draw_preview: Callable[[str], str] | None = None,
+    resolve_wildcard: bool = True
+) -> list[str]:
+    
     if not options:
         if sys.platform != "win32":
             print("[Warning] Prompt function only tested on windows, please report issue on github if your platform does not work properly.")
@@ -616,6 +712,10 @@ def input_add_options(prompt: str, options: list[str], wildcard: bool = False, d
     CURSOR_RIGHT = "\033[{}D"
     ABS_COLUMN = "\033[{}G"
     CLEAR_DOWN = "\033[J"
+    SAVE_CURSOR = "\033[s"
+    RESTORE_CURSOR = "\033[u"
+    SCROLL_UP = "\033[{}T"
+    SCROLL_DOWN = "\033[{}S"
     
     if os.name == "nt":
         os.system("")
@@ -623,36 +723,109 @@ def input_add_options(prompt: str, options: list[str], wildcard: bool = False, d
     # If prompt starts with newline, move to newline before replacing all
     if prompt[0] in ('\r', '\n'): print()        
     prompt = prompt.strip('\r\n').replace('\r', '').replace('\n', ' ')
+
+    def calc_wildselection():
+        nonlocal wild_selection, selected
+        if not wildcard or not preview_wildcard: return
+        
+        wild_selection.clear()
+        
+        wild_items = [item for item in selected if '*' in item]
+        
+        for item in remaining:
+            for wild in wild_items:
+                if fnmatch.fnmatch(item, wild):
+                    wild_selection.append(item)
+                    break
+                
+        return wild_selection
     
+    def is_wildcard_selected() -> bool:
+        return wildcard and preview_wildcard and selected and '*' in selected[select_index]
+    
+    def update_wild_matches():
+        nonlocal wild_matches, wild_count, max_wild
+        if not is_wildcard_selected(): 
+            wild_count = 0
+            wild_matches.clear()
+            return
+        
+        wild_matches = [
+                item for item in options
+                if fnmatch.fnmatch(item, selected[select_index])
+            ]
+        wild_count = len(wild_matches)
+        
     def create_prompt():
-        nonlocal prompt_count, options_count, remaining, prompt, new_prompt, cursor_pos, selected
-        new_prompt = f"{prompt} {delimeter.join(selected)}" 
-        if selected:
-            new_prompt += ", "
-        prompt_count = len(new_prompt) + 1
+        nonlocal prompt_count, options_count, remaining, prompt, cursor_pos, selected #, new_prompt
+        # new_prompt = f"{prompt} {delimeter.join(selected)}" 
+        # if selected:
+        #     new_prompt += ", "
+        # prompt_count = len(new_prompt) + 1
         options_count = len(remaining)
         cursor_pos = len(selection_chars)
+        calc_wildselection()
+        update_wild_matches()
+    
+    # TODO: Unused
+    @dataclass
+    class PreviewData:
+        draw_start: int
+        max_items: int
+        count: int        
     
     selection_chars: list = []
-    new_prompt: str
-    prompt_count: int
+    # new_prompt: str
+    prompt_count: int = len(prompt) + 1
     options_count: int 
-    select_index: int = -1
+    choice_index: int = -1
     cursor_pos: int = 0
     options = list(options)
     remaining: list[str] = options.copy()
     selected: list[str] = []
+    wild_selection: list[str] = []
+    wild_matches: list[str] = []
+    depth: int = 0
+    last_depth: int = 0
+    select_index: int = 0
+    max_height = get_terminal_height()
+    # preview: PreviewData = PreviewData()
+    # preview.draw_start = 0
+    # preview.max_items = max_height - 4
+    # preview.count = len(selected)
+    # wild_preview: PreviewData = PreviewData()
+    # wild_preview.draw_start = 0
+    # wild_preview.count = 0
+    # wild_preview.max_items = preview.max_items - 3
+    
+    max_items = max_height - 4
+    draw_start: int = 0
+    sel_count = len(selected)
+    
+    wild_start: int = 0
+    wild_count = len(wild_matches)
+    max_wild: int = max_items - 7
+    
     
     create_prompt()
     
+    def clear_line():
+        sys.stdout.write("\033[1G" + CLEAR_LINE)
+        
     def add_option(item):
-        nonlocal selected, selection_chars, cursor_pos
+        nonlocal selected, selection_chars, cursor_pos, draw_start, max_items, sel_count
         if wildcard and '*' in item:
-            import fnmatch
+            # import fnmatch
         
             if any(fnmatch.fnmatch(o, item) for o in options):
                 selected.append(item)
                 selection_chars.clear()
+                sel_count += 1
+                
+                # Ensure bottom of list visible
+                if sel_count > max_items:
+                    draw_start = max(sel_count - max_items, 0)
+                    
                 create_prompt()
             return
         
@@ -666,7 +839,13 @@ def input_add_options(prompt: str, options: list[str], wildcard: bool = False, d
             
             selected.append(item)
             selection_chars.clear()
-            remaining.remove(item)
+            remaining.remove(item)            
+            sel_count += 1
+            
+            # Ensure bottom of list visible
+            if sel_count > max_items:
+                draw_start = max(sel_count - max_items, 0)
+            
             create_prompt()
             return
         
@@ -675,34 +854,242 @@ def input_add_options(prompt: str, options: list[str], wildcard: bool = False, d
                 selection_chars = list(rem)
                 cursor_pos = len(rem)
                 break
-    
-    def remove_option():
+            
+    def remove_option(delete: bool = False):
+        nonlocal selected, select_index
         if not selected:
             return
         
-        last = selected.pop()
-        if not wildcard or '*' not in last:
-            remaining.append(last)
+        if delete or is_wildcard_selected():
+            item = selected[select_index]
+            selected = selected[:select_index] + selected[select_index + 1:]            
+        else:
+            item = selected.pop()
+            
+        if select_index >= len(selected):
+            select_index = max(len(selected) - 1, 0)
+            
+        if not wildcard or '*' not in item:
+            remaining.append(item)
+
         create_prompt()
         
+    def return_to_top(clear: bool = False):
+        nonlocal depth
+        sys.stdout.flush()
+        # if not clear:
+        #     height = get_terminal_height()
+            
+        #     if depth > height:
+        #         remaining_lines = depth
+        #         while remaining_lines:
+        #             inc = min(remaining_lines, height - 1)
+        #             sys.stdout.write(CURSOR_UP.format(inc))
+        #             sys.stdout.write(SCROLL_UP.format(inc))
+        #             remaining_lines -= inc
+        #         # TODO: incrementally go up each screen and scroll
+        #     else:
+        #         sys.stdout.write(CURSOR_UP.format(depth))
+        #     depth = 0
+        #     return
+        
+        for i in range(depth): #range(len(selected) + 1):
+            sys.stdout.write(CURSOR_UP.format(1))
+            depth -= 1
+            if clear:
+                sys.stdout.write("\033[1G" + CLEAR_LINE)
+               
+                
+    def draw_list():
+        nonlocal selected, depth, last_depth, select_index, wild_selection, draw_start, max_height, max_items, sel_count, wild_matches, wild_count, wild_start
+        if not selected:
+            
+            if last_depth:
+                for i in range(last_depth):
+                    sys.stdout.write('\n')
+                    sys.stdout.write("\033[1G" + CLEAR_LINE)
+                depth += last_depth
+                return_to_top()
+            
+            return
+        
+        def write_item(item: str):
+            nonlocal depth
+            sys.stdout.write('\n')
+            sys.stdout.write("\033[1G" + CLEAR_LINE)
+            sys.stdout.write(f" - {item}")
+            sys.stdout.flush()
+            depth += 1
+        
+        wildcard_selected = is_wildcard_selected()
+        
+        if wildcard_selected:
+            sel_start = max(select_index - 1, 0)
+            sel_end = min(select_index + 1, sel_count-1)
+            mini_previews = selected[sel_start:sel_end+1]
+            mini_sel_index = 1 if select_index else 0
+            # wild_item = selected[select_index]
+            # write_item(f"[sel] {wild_item}")
+            # sys.stdout.write('\n')
+            # sys.stdout.write("\033[1G" + CLEAR_LINE)
+            # sys.stdout.write("Use PAGE UP/DOWN to")
+            for i in range(0, len(mini_previews)):
+                sel = mini_previews[i]
+                if i == mini_sel_index:
+                    write_item(f"[sel] {sel}")
+                else:
+                    write_item(sel)
+            if sel_count > len(mini_previews):
+                write_item(f"--- Truncated [{sel_start}-{sel_end}]/{sel_count - 1} --- SHIFT + UP/DOWN ---")
+                
+            # wild_matches = [
+            #         item for item in options
+            #         if fnmatch.fnmatch(item, wild_item)
+            #     ]
+            
+            # wild_count = len(wild_matches)
+            # max_wild = max_items - 2
+            max_start = max(wild_count - max_wild, 0)
+            wild_start = min(wild_start, max_start)
+            draw_count = min(wild_count, max_wild)
+            draw_end = wild_start + draw_count
+            
+            sys.stdout.write('\n')
+            sys.stdout.write("\033[1G" + CLEAR_LINE)
+            sys.stdout.write('\n')
+            sys.stdout.write("\033[1G" + CLEAR_LINE)
+            sys.stdout.write("Wildcard matches:")
+            depth += 2
+            try:
+                for i in range(wild_start, draw_end):
+                # for i, sel in enumerate(selected):
+                    sel = wild_matches[i]
+                    write_item(sel)
+                    
+                if draw_count < wild_count:
+                    write_item(f"--- Truncated [{wild_start}-{draw_end-1}]/{wild_count-1} --- PAGE UP/DOWN ---")
+            except Exception as e:
+                print(f"Error: {e}")
+            
+        else:        
+            # max_height = get_terminal_height()
+            # max_items = max_height - 4
+            # sel_count = len(selected)
+            max_start = max(sel_count - max_items, 0)
+            draw_start = min(draw_start, max_start)
+            draw_count = min(sel_count, max_items)
+            draw_end = min(sel_count, draw_start + draw_count)
+            
+            bs_index = sel_count - 1
+            can_delete = len(selection_chars) == 0
+            
+            if draw_start > max_start:
+                draw_start = max_start
+                                
+            if len(selected) == 1:
+                sel = selected[0]
+                if can_delete:
+                    write_item(f"[del/bs] {sel}")
+                elif draw_preview:
+                    write_item(draw_preview(sel))
+                else:
+                    write_item(sel)
+            else:
+                try:
+                    for i in range(draw_start, draw_end):
+                    # for i, sel in enumerate(selected):
+                        sel = selected[i]
+                        if can_delete:
+                            if i == select_index:
+                                if i == bs_index:
+                                    write_item(f"[sel/del/bs] {sel}")
+                                else:
+                                    write_item(f"[sel/del] {sel}")
+                            elif i == bs_index:
+                                write_item(f"[bs] {sel}")
+                            elif draw_preview:
+                                write_item(draw_preview(sel))
+                            else:
+                                write_item(sel)
+                        elif i == select_index:
+                            write_item(f"[sel] {sel}")
+                        elif draw_preview:
+                            write_item(draw_preview(sel))
+                        else:
+                            write_item(sel)
+                except Exception as e:
+                    print(f"Error: {e}")
+            
+            
+                        
+            if draw_count < sel_count:
+                write_item(f"--- Truncated [{draw_start}-{draw_end}]/{sel_count} --- PAGE UP/DOWN ---")
+                
+            
+            # write_item(f"[del] {del_item}")
+            # for sel in selected[1:-1]:
+            #     write_item(sel)
+            # write_item(f"[bs] {back_item}")
+            
+        # if wildcard and preview_wildcard and wild_selection:
+        #     sys.stdout.write('\n')
+        #     sys.stdout.write("\033[1G" + CLEAR_LINE)
+        #     sys.stdout.write('\n')
+        #     sys.stdout.write("\033[1G" + CLEAR_LINE)
+        #     sys.stdout.write("Wildcard matches:")
+        #     depth += 2
+        #     for wild in wild_selection:
+        #         write_line(wild)
+        
+        new_depth = depth
+        erase_depth = min(last_depth - depth, max_height)
+        if erase_depth > 0:
+            for i in range(erase_depth):
+                sys.stdout.write('\n')
+                sys.stdout.write("\033[1G" + CLEAR_LINE)
+            depth += erase_depth
+        
+        last_depth = new_depth
+        return_to_top()
+        
     try:
-        print("\nUse ⬆⬇ Keys to select options. Press Enter when empty to confirm, or Enter to add text. Escape when empty to delete last.")
+        print("\nUse ⬆⬇ Keys to select options, hold SHIFT to select for deletion. Press Enter when empty to confirm, or Enter to add text. Escape when empty to delete last.")
         # # Draw the prompt
         # sys.stdout.write(new_prompt)
         # sys.stdout.flush()
+        # sys.stdout.write(SAVE_CURSOR)
 
         # TODO: Optimize
         while True:
+            
+            max_height = get_terminal_height()
+            max_items = max_height - 5
+            sel_count = len(selected)
+            max_wild = max_items - 7
+            # preview.max_items = max_height - 4
+            # preview.count = len(selected)
+            
+            
+            # if sel_count 
+            
+            # max_start = max(sel_count - max_items, 0)
+            # draw_count = min(sel_count, max_items)
+            # draw_end = draw_start + draw_count
+            
             current_text = "".join(selection_chars)
 
             # Redraw the prompt
+            # sys.stdout.write(RESTORE_CURSOR)
             sys.stdout.write("\033[1G" + CLEAR_LINE)
-            sys.stdout.write(f"{new_prompt} {current_text}")
+            # sys.stdout.write(SAVE_CURSOR)
+            sys.stdout.write(f"{prompt} {current_text}")
+            draw_list()
+            # sys.stdout.write(f"{new_prompt} {current_text}")
             sys.stdout.write(ABS_COLUMN.format(prompt_count + cursor_pos + 1))
             sys.stdout.flush()
 
             # Read input
-            char = get_char_async(timeout=0.05)
+            char, mod = get_char_async(timeout=0.05)
 
             if char is None:
                 continue
@@ -725,27 +1112,56 @@ def input_add_options(prompt: str, options: list[str], wildcard: bool = False, d
                 # Handle Delete
                 x, y = get_posix_cursor_pos()
                 col = x - len(prompt)
-                if len(selection_chars) > col:
-                    selection_chars.pop(col)
-                    select_index = -1
+                if len(selection_chars) >= col:
+                    selection_chars.pop(col - 1)
+                    choice_index = -1
+                elif len(selection_chars) == 0:
+                    remove_option(delete=True)
+                    
+            elif char == "PAGE_UP":
+                if is_wildcard_selected():
+                    if wild_start > 0:
+                        wild_start -= 1
+                else:
+                    if draw_start > 0:
+                        draw_start -= 1
+                    
+            elif char == "PAGE_DOWN":
+                if is_wildcard_selected():
+                    if wild_start < wild_count - max_wild:
+                        wild_start += 1
+                else:
+                    if draw_start < len(selected) - max_items:
+                        draw_start += 1
 
             elif char == "\x03":
                 # Handle Ctrl+C
                 raise KeyboardInterrupt
             
             elif char in ("UP", "DOWN"):
-                if options_count:
-                    if select_index == -1:
-                        select_index = 0 if char == "UP" else options_count - 1                        
-                    elif char == "UP":
-                        select_index -= 1
-                        if select_index < 0:
-                            select_index = options_count - 1
+                
+                if mod == "SHIFT":
+                    if char == "UP":
+                        if select_index > 0:
+                            select_index -= 1
                     else:
-                        select_index += 1
-                        if select_index >= options_count:
-                            select_index = 0
-                    selection_chars = list(remaining[select_index])
+                        if select_index < len(selected) - 1:
+                            select_index += 1
+                    
+                    update_wild_matches()
+                                            
+                elif options_count:
+                    if choice_index == -1:
+                        choice_index = 0 if char == "DOWN" else options_count - 1                        
+                    elif char == "UP":
+                        choice_index -= 1
+                        if choice_index < 0:
+                            choice_index = options_count - 1
+                    else:
+                        choice_index += 1
+                        if choice_index >= options_count:
+                            choice_index = 0
+                    selection_chars = list(remaining[choice_index])
                     cursor_pos = len(selection_chars)
                 
             elif char in ("LEFT", "RIGHT"):
@@ -770,8 +1186,8 @@ def input_add_options(prompt: str, options: list[str], wildcard: bool = False, d
                 
             elif char and ord(char) >= 32:
                 # Append typed character
-                selection_chars.append(char)
-                select_index = -1
+                selection_chars.insert(cursor_pos, char)
+                choice_index = -1
                 cursor_pos += 1
 
     except KeyboardInterrupt:
@@ -779,21 +1195,25 @@ def input_add_options(prompt: str, options: list[str], wildcard: bool = False, d
         sys.stdout.flush()
         raise
     
-    if wildcard:
-        import fnmatch
+    if wildcard and resolve_wildcard:
+        # import fnmatch
         final_list = set()
+
         for item in selected:
             if '*' in item:
                 final_list.update({
                     option
                     for option in options
-                    if any(
-                        fnmatch.fnmatchcase(option, pattern)
-                        for pattern in selected
-                    )
+                    if fnmatch.fnmatch(option, item)
+                    # if any(
+                    #     fnmatch.fnmatchcase(option, pattern)
+                    #     for pattern in selected
+                    # )
                 })
             else:
                 final_list.add(item)
+        return final_list
+    
     print()
     return selected
 
@@ -891,7 +1311,7 @@ def prompt_regex(message: str, preview_options: list[str]) -> str:
             sys.stdout.flush()
 
             # Read input
-            char = get_char_async(timeout=0.05)
+            char, mod = get_char_async(timeout=0.05)
 
             if char is None:
                 continue
