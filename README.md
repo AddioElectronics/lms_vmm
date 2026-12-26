@@ -29,8 +29,6 @@ Currently only supports Windows.
 
 ## Usage
 
-> Non wizard CLI usage is on the TODO list, but not currently a high priority.
-
 Run the tool from command line:
 ```bash
 python -m lms_vmm
@@ -44,8 +42,16 @@ The tool will guide you through:
 After generating the model file, they will be selectable in your standard model list.
 If you combine more than one GGUF into a single virtual model, you can switch between them by choosing a different variant when loading the model.
 
+<img width="751" height="387" alt="model_select" src="https://github.com/user-attachments/assets/53ad4c18-3170-4618-b30e-daada88a022d" />
+
 This is especially handy with third-party tools such as the Continue VS Code extension: rather than registering every model separately and switching models inside Continue each time, you only need to change the selected variant in LM Studio.
 
+## Roadmap
+
+> Notice: Tool is not currently a high priority, and may not receive updates for the foreseeable future.
+
+1. Non-wizard CLI usage
+2. Modifying/extending current virtual models
 
 ## License
 
