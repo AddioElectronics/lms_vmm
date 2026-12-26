@@ -9,12 +9,7 @@ import yaml
 from pathlib import Path
 from . import prompts
 
-parser = argparse.ArgumentParser(
-    description="Create virtual model to act as a preset",
-    add_help=True
-)
-
-# TODO: Add arguments
+# TODO: Add arguments (Switch to dev branch)
 
 if sys.platform == 'win32':
     models_dir = Path("~/.lmstudio/models").expanduser().resolve()
@@ -312,8 +307,6 @@ def vm_wizard() -> VMInputData:
     }
 
 def main():
-    # args = parser.parse_args()
-
     print(f"Loading model index file...")
     model_index_file = load_index_file()
     model_index = model_index_file["models"]
@@ -351,4 +344,5 @@ def main():
     yaml_data = assemble_model_file(vm_data, final_models)
     save_to_yaml(yaml_data, vm_data["vm_path"])
 
-main()
+if __name__ == "__main__":
+    main()
